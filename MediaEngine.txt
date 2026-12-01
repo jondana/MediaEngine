@@ -701,7 +701,7 @@ FFMPEG_CANONICAL_PRIMARIES = {
     "bt2020-12": "bt2020", "bt2020_10": "bt2020", "bt2020_12": "bt2020", "smpte428": "smpte428",
     "smpte431": "smpte431", "dci-p3": "smpte431", "dci_p3": "smpte431",
     "smpte432": "smpte432", "p3": "smpte432", "display-p3": "smpte432", "display_p3": "smpte432",
-    "jedec-p22": "jedec-p22"
+    "jedec-p22": "jedec-p22", "ebu3213": "jedec-p22"
 }
 
 FFMPEG_CANONICAL_TRC = {
@@ -4343,7 +4343,7 @@ class EncoderApp:
         ctk.CTkLabel(r_res, text="Framerate", width=60, anchor="w", font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold")).pack(side="left")
         self.framerate_var = ctk.StringVar(value="Original")
         self.framerate_cb = ctk.CTkOptionMenu(
-            r_res, values=["Original", "60 fps", "50 fps", "30 fps", "25 fps", "24 fps"],
+            r_res, values=["Original", "60 fps", "59.94 fps", "50 fps", "30 fps", "29.97 fps", "25 fps", "24 fps", "23.976 fps"],
             variable=self.framerate_var, command=lambda v: self.mark_custom_settings(),
             width=105, height=30, corner_radius=8, fg_color="#1a1a1a", button_color="#242424", button_hover_color="#2e2e2e",
             font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold"), dropdown_font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold")
@@ -7217,8 +7217,6 @@ class EncoderApp:
                 d_tags = {str(k).lower(): v for k, v in (s.get("tags") or {}).items()}
                 if "timecode" in d_tags: timecode = d_tags["timecode"]
         v_stream = next((s for s in streams if s.get("codec_type") == "video" and (s.get("disposition", {}) or {}).get("attached_pic") != 1), None)
-        if not v_stream:
-            v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
         if v_stream:
             if "duration" in v_stream:
                 try: duration = max(duration, float(v_stream["duration"]))
@@ -7348,6 +7346,31 @@ class EncoderApp:
     def get_audio_args(self, filepath, probe_data=None, keep_pcm=False, drop_indices=None):
         data = probe_data if (probe_data and probe_data.get("streams")) else self.probe_media_file(filepath)
         streams = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
+        if not hasattr(self, "_decodable_audio_codecs"):
+            dec_set = None
+            try:
+                cres = subprocess.run([FFMPEG_BIN, "-hide_banner", "-codecs"], capture_output=True, text=True, timeout=5)
+                if cres.returncode == 0 and cres.stdout:
+                    parsed = set()
+                    in_body = False
+                    for cline in cres.stdout.splitlines():
+                        sline = cline.strip()
+                        if sline.startswith("-------"):
+                            in_body = True
+                            continue
+                        if not in_body or len(sline) < 8:
+                            continue
+                        parts = sline.split(None, 2)
+                        if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][0] == "D" and parts[0][2] == "A":
+                            parsed.add(parts[1].lower())
+                    if parsed:
+                        dec_set = parsed
+            except Exception:
+                pass
+            self._decodable_audio_codecs = dec_set
+        fmt_name = str(data.get("format", {}).get("format_name") or "").lower()
+        is_bmff_src = any(k in fmt_name for k in ("mov", "mp4", "m4a", "3gp"))
+        std_aac_layouts = {"mono", "stereo", "3.0", "4.0", "5.0", "5.0(side)", "5.1", "5.1(side)", "7.1"}
         args = []
         out_a_idx = 0
         for s in streams:
@@ -7356,9 +7379,17 @@ class EncoderApp:
                 continue
             if drop_indices and s_idx in drop_indices:
                 continue
-            codec = s.get("codec_name", "").lower()
+            codec = str(s.get("codec_name") or "").strip().lower()
+            codec_tag = str(s.get("codec_tag_string") or "").strip().lower()
+            no_dec = (codec in ("", "none", "unknown")) or (self._decodable_audio_codecs is not None and codec not in self._decodable_audio_codecs) or (self._decodable_audio_codecs is None and codec in ("apac", "apple_apac"))
+            if no_dec:
+                self.append_log(f"ℹ️ [AUDIO] Skipping unsupported audio stream #{s_idx} ({codec_tag or codec or 'unknown'}) in '{os.path.basename(filepath)}'.\n")
+                continue
             try: ch = int(s.get("channels") or 2)
             except: ch = 2
+            ch_layout = str(s.get("channel_layout") or "").strip().lower()
+            try: sr = int(s.get("sample_rate") or 48000)
+            except: sr = 48000
             br = "512k" if ch >= 8 else ("448k" if ch >= 6 else ("256k" if ch >= 4 else ("192k" if ch >= 2 else "128k")))
             st_raw = s.get("start_time") or data.get("format", {}).get("start_time")
             is_zero_start = True if st_raw is None else False
@@ -7372,12 +7403,17 @@ class EncoderApp:
             if keep_pcm and ("pcm" in codec or codec in ("wav", "aiff")):
                 pcm_target = "pcm_s16le" if ("16" in codec and "24" not in codec and "32" not in codec) else "pcm_s24le"
                 args.extend([f"-c:a:{out_a_idx}", pcm_target])
-            elif codec == "aac" and is_zero_start:
+            elif codec == "aac" and is_zero_start and is_bmff_src:
                 args.extend([f"-c:a:{out_a_idx}", "copy"])
-            elif ch > 8:
-                args.extend([f"-c:a:{out_a_idx}", "aac", f"-ac:a:{out_a_idx}", "2", f"-b:a:{out_a_idx}", "256k"])
             else:
-                args.extend([f"-c:a:{out_a_idx}", "aac", f"-b:a:{out_a_idx}", br])
+                needs_downmix = (ch > 8) or (ch > 2 and ch_layout not in std_aac_layouts)
+                args.extend([f"-c:a:{out_a_idx}", "aac"])
+                if needs_downmix:
+                    args.extend([f"-ac:a:{out_a_idx}", "2", f"-b:a:{out_a_idx}", "256k"])
+                else:
+                    args.extend([f"-b:a:{out_a_idx}", br])
+                if sr > 96000 or sr < 8000:
+                    args.extend([f"-ar:a:{out_a_idx}", "48000"])
             stags = s.get("tags", {}) or {}
             if "language" in stags:
                 args.extend([f"-metadata:s:a:{out_a_idx}", f"language={stags['language']}"])
@@ -7385,7 +7421,7 @@ class EncoderApp:
                 args.extend([f"-metadata:s:a:{out_a_idx}", f"title={stags['title']}"])
             out_a_idx += 1
         if not args:
-            args = ["-map", "0:a?", "-c:a", "copy"]
+            args = ["-an"] if streams else ["-map", "0:a?", "-c:a", "copy"]
         return args
 
     def get_subtitle_args(self, filepath, probe_data=None):
@@ -7411,8 +7447,6 @@ class EncoderApp:
         data = probe_data if probe_data is not None else self.probe_media_file(filepath)
         streams = data.get("streams", [])
         v_stream = next((s for s in streams if s.get("codec_type") == "video" and (s.get("disposition", {}) or {}).get("attached_pic") != 1), None)
-        if not v_stream:
-            v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
         if v_stream:
             raw_range = v_stream.get("color_range", "")
             range_ff, range_x265 = ("full", "full") if raw_range in ["pc", "full", "jpeg"] else ("tv", "limited")
@@ -7793,6 +7827,18 @@ class EncoderApp:
                 encoder_choice = "AppleMediaEngine"
                 q_val = getattr(self, "last_vt_quality", 69)
 
+            eff_w = target_w or disp_w
+            eff_h = target_h or disp_h
+            if not has_alpha and is_videotoolbox and eff_w > 0 and eff_h > 0:
+                if is_h264 and (eff_w > 4096 or eff_h > 4096):
+                    self.append_log(f"ℹ️ [NOTICE] Resolution ({eff_w}x{eff_h}) exceeds H.264 hardware limit (4096px) for '{display_name}'. Routing to CPU (libx264).\n")
+                    is_videotoolbox = False
+                    encoder_choice = "CPU"
+                elif eff_w < 128 or eff_h < 128:
+                    self.append_log(f"ℹ️ [NOTICE] Resolution ({eff_w}x{eff_h}) below VideoToolbox minimum for '{display_name}'. Routing to CPU encoder.\n")
+                    is_videotoolbox = False
+                    encoder_choice = "CPU"
+
             saved_enc = settings.get("quality_encoder", settings.get("encoder", "AppleMediaEngine"))
             raw_q = int(settings.get("quality", 69 if is_videotoolbox else 18))
 
@@ -7890,8 +7936,6 @@ class EncoderApp:
 
             range_ff, range_x265, color_space, color_prim, color_trc, master_display_str, cll_str = self.get_color_and_hdr_metadata(f, probe_data=probe)
             v_s0_probe = next((s for s in probe.get("streams", []) if s.get("codec_type") == "video" and (s.get("disposition", {}) or {}).get("attached_pic") != 1), None)
-            if not v_s0_probe:
-                v_s0_probe = next((s for s in probe.get("streams", []) if s.get("codec_type") == "video"), None)
             v_codec_in = str(v_s0_probe.get("codec_name", "")).lower() if v_s0_probe else ""
             is_nle_master = any(k in v_codec_in for k in ("prores", "dnxhd", "dnxhr"))
             preset_name = settings.get("preset", "")
@@ -7913,9 +7957,9 @@ class EncoderApp:
             c_prim_num = PRIMARIES_MAP.get(str(color_prim).lower()) or (9 if wide_or_hdr else default_num)
             c_trc_num = TRANSFER_MAP.get(str(color_trc).lower()) or (16 if is_pq else (18 if is_hlg else default_num))
             c_matrix_num = MATRIX_MAP.get(str(color_space).lower()) or (9 if wide_or_hdr else default_num)
-            ff_prim = FFMPEG_CANONICAL_PRIMARIES.get(str(color_prim).lower(), color_prim) if color_prim else ("bt2020" if wide_or_hdr else default_matrix)
-            ff_trc = FFMPEG_CANONICAL_TRC.get(str(color_trc).lower(), color_trc) if color_trc else ("smpte2084" if is_pq else ("arib-std-b67" if is_hlg else default_matrix))
-            ff_space = FFMPEG_CANONICAL_SPACE.get(str(color_space).lower(), color_space) if color_space else ("bt2020nc" if wide_or_hdr else default_matrix)
+            ff_prim = FFMPEG_CANONICAL_PRIMARIES.get(str(color_prim).lower(), "bt2020" if wide_or_hdr else default_matrix) if color_prim else ("bt2020" if wide_or_hdr else default_matrix)
+            ff_trc = FFMPEG_CANONICAL_TRC.get(str(color_trc).lower(), "smpte2084" if is_pq else ("arib-std-b67" if is_hlg else default_matrix)) if color_trc else ("smpte2084" if is_pq else ("arib-std-b67" if is_hlg else default_matrix))
+            ff_space = FFMPEG_CANONICAL_SPACE.get(str(color_space).lower(), "bt2020nc" if wide_or_hdr else default_matrix) if color_space else ("bt2020nc" if wide_or_hdr else default_matrix)
 
             if not wide_or_hdr and not is_p3 and not is_sd:
                 ff_prim = "bt709"
@@ -7934,6 +7978,12 @@ class EncoderApp:
                 if ff_trc: sp_pre.append(f"color_trc={ff_trc}")
                 if ff_space: sp_pre.append(f"colorspace={ff_space}")
                 vf_filters.append(f"setparams={':'.join(sp_pre)}")
+
+            field_order = str(v_s0_probe.get("field_order") or "").strip().lower() if v_s0_probe else ""
+            is_interlaced = field_order in ("tt", "bb", "tb", "bt")
+            if is_interlaced and not has_alpha and width > 0 and height > 0:
+                vf_filters.append("bwdif=mode=0:parity=-1:deint=1")
+                self.append_log(f"ℹ️ [DEINTERLACE] Interlaced source ({field_order}) detected for '{display_name}'. Applying bwdif deinterlacing.\n")
 
             if target_w and target_h and (target_w != disp_w or target_h != disp_h):
                 vf_filters.append(f"scale={target_w}:{target_h}:flags=lanczos+accurate_rnd+full_chroma_int")
@@ -7981,7 +8031,16 @@ class EncoderApp:
 
             target_fps = None
             if chosen_fps_val:
-                if abs(chosen_fps_val - 30.0) < 0.1:
+                if abs(chosen_fps_val - 29.97) < 0.01:
+                    if fps >= 28.0 or is_vfr or is_low:
+                        target_fps = 29.97
+                elif abs(chosen_fps_val - 59.94) < 0.01:
+                    if fps >= 58.0 or (is_vfr and fps >= 50.0):
+                        target_fps = 59.94
+                elif abs(chosen_fps_val - 23.976) < 0.01:
+                    if fps >= 23.9 or is_vfr or is_low:
+                        target_fps = 23.976
+                elif abs(chosen_fps_val - 30.0) < 0.1:
                     # Target 30 fps: only downsample videos 30 or over, never turn 29.97 into 30.0
                     if is_ntsc_2997:
                         # Video is already 29.97: keep 29.97 (conform to CFR if VFR)
@@ -8133,9 +8192,10 @@ class EncoderApp:
 
             is_10bit = any(x in pix_fmt_in for x in ("10le", "10be", "p010", "p210", "10")) or ("10" in in_profile)
             is_h264_input = in_codec in ("h264", "avc", "avc1")
-            is_true_hdr = (is_pq or bool(master_display_str or cll_str))
+            is_true_hdr = (is_pq or is_hlg or bool(master_display_str or cll_str))
+            is_unsupported_hwdec_fmt = any(x in pix_fmt_in for x in ("444", "gbr", "rgb")) or (pix_fmt_in in ("yuv422p", "yuvj422p"))
             can_hwaccel_dec = (
-                has_video and not is_true_hdr and not has_alpha and not is_vfr_or_low and not is_h264_input and (
+                has_video and not is_true_hdr and not has_alpha and not is_vfr_or_low and not is_h264_input and not is_interlaced and not is_unsupported_hwdec_fmt and (
                     ("hevc" in in_codec or "h265" in in_codec) or
                     ("prores" in in_codec)
                 )
@@ -8178,7 +8238,7 @@ class EncoderApp:
             if has_video:
                 if timecode:
                     tc_str = str(timecode).strip()
-                    if ";" in tc_str and not (29.9 < fps < 30.05 or 59.9 < fps < 60.05): tc_str = tc_str.replace(";", ":")
+                    if ";" in tc_str and not (29.9 < fps < 29.99 or 59.9 < fps < 59.98): tc_str = tc_str.replace(";", ":")
                     if re.match(r"^\d{2}:\d{2}:\d{2}[:;]\d{2}$", tc_str): cmd.extend(["-timecode", tc_str])
 
                 cmd.extend(["-sws_flags", "lanczos+accurate_rnd+full_chroma_int"])
@@ -8211,7 +8271,7 @@ class EncoderApp:
                     c_trc_val = c_trc_num
                     c_matrix_val = c_matrix_num
                     if is_h264:
-                        x264_opts_list = [f"colorprim={ff_prim}", f"transfer={ff_trc}", f"colormatrix={ff_space}", f"range={range_ff}"]
+                        x264_opts_list = [f"colorprim={ff_prim}", f"transfer={ff_trc}", f"colormatrix={ff_space}", f"fullrange={'on' if range_ff == 'full' else 'off'}"]
                         cmd.extend(["-crf", str(q_val), "-preset", speed_preset, "-g", str(gop_size), "-keyint_min", str(min_keyint), "-x264-params", ":".join(x264_opts_list), "-tag:v", v_tag, "-movflags", movflags_str, "-strict", "experimental"])
                     else:
                         x265_opts_list = ["sao=0", "aq-mode=3", "aq-strength=0.8", "rc-lookahead=25", "deblock=-1,-1", "psy-rd=1.5", "psy-rdoq=1.0", f"keyint={gop_size}", f"min-keyint={min_keyint}", f"range={range_x265}", "repeat-headers=1"]
@@ -8298,7 +8358,7 @@ class EncoderApp:
                                 line_lower = eline.lower()
                                 if any(noise in line_lower for noise in ignored_patterns):
                                     continue
-                                if any(k in line_lower for k in ("error", "warning", "fatal", "failed", "unsupported", "does not match")):
+                                if any(k in line_lower for k in ("error", "warning", "fatal", "failed", "unsupported", "does not match", "no decoder", "no encoder", "invalid argument")):
                                     clean_e = eline.strip()
                                     if clean_e:
                                         chunk.append(f"  [{display_name}] {clean_e}\n")
@@ -8476,7 +8536,7 @@ class EncoderApp:
                                 break
                         subtitle_args = []
                         continue
-                    if "-hwaccel" in cmd and any(k in stderr_dump.lower() for k in ("decode", "hwaccel", "vt hardware decode", "videotoolbox decoding", "videotoolbox format", "failed to map underlying", "decompression session")):
+                    if "-hwaccel" in cmd and any(k in stderr_dump.lower() for k in ("failed to decode", "error while decoding", "decode error", "decoding failed", "video decode", "hwaccel", "vt hardware decode", "videotoolbox decoding", "videotoolbox format", "format videotoolbox", "not support hardware", "failed to map underlying", "decompression")):
                         hw_idx = cmd.index("-hwaccel")
                         del cmd[hw_idx:hw_idx + 2]
                         self.append_log(f"⚠️ Retrying '{display_name}' using software decoding...\n")
