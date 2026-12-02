@@ -630,7 +630,7 @@ def get_default_presets():
             "encoder": "AppleMediaEngine",
             "chroma": "10-Bit 4:2:0",
             "resolution": "Original",
-            "framerate": "30 fps",
+            "framerate": "29.97 fps",
             "container": "Auto",
             "quality": "52",
             "quality_encoder": "AppleMediaEngine",
