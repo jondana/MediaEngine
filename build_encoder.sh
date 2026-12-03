@@ -3454,73 +3454,94 @@ class EncoderApp:
                 jobs = max(3, mult * 3)
                 return {"max_units": jobs * 2, "max_8k": mult, "max_jobs": jobs}
 
+    def _get_running_pool_stats(self):
+        vt_units, vt_8k, vt_jobs = 0, 0, 0
+        cpu_units, cpu_jobs = 0, 0
+        for rid in self.running_ids:
+            it = self.items_by_id.get(rid)
+            if not it:
+                continue
+            w = it.get("res_weight", 1)
+            is8 = it.get("is_8k", False)
+            enc = it.get("settings", {}).get("encoder", "AppleMediaEngine")
+            if enc == "CPU":
+                cpu_units += w
+                cpu_jobs += 1
+            else:
+                vt_units += w
+                vt_jobs += 1
+                if is8:
+                    vt_8k += 1
+        return {
+            "vt_units": vt_units, "vt_8k": vt_8k, "vt_jobs": vt_jobs,
+            "cpu_units": cpu_units, "cpu_jobs": cpu_jobs,
+        }
+
+    def _pool_fits(self, stats, w=0, is8=False, enc=None):
+        mode = getattr(self, "concurrency_mode", "Balanced")
+        vt_b = self.get_concurrency_budget(encoder="AppleMediaEngine")
+        cpu_b = self.get_concurrency_budget(encoder="CPU")
+
+        vt_u, vt_8, vt_j = stats["vt_units"], stats["vt_8k"], stats["vt_jobs"]
+        cpu_u, cpu_j = stats["cpu_units"], stats["cpu_jobs"]
+
+        if enc is not None:
+            if enc == "CPU":
+                cpu_u += w
+                cpu_j += 1
+            else:
+                vt_u += w
+                vt_j += 1
+                if is8:
+                    vt_8 += 1
+
+        total_j = vt_j + cpu_j
+        if total_j <= 1:
+            return True
+        if mode == "Sequential":
+            return False
+
+        vt_ok = (vt_j <= 1) or (vt_j <= vt_b["max_jobs"] and vt_u <= vt_b["max_units"] and vt_8 <= vt_b["max_8k"])
+        cpu_ok = (cpu_j <= 1) or (cpu_j <= cpu_b["max_jobs"] and cpu_u <= cpu_b["max_units"])
+        total_ok = (total_j <= vt_b["max_jobs"])
+        return vt_ok and cpu_ok and total_ok
+
     def rebalance_concurrency(self):
         with self.process_lock:
-            active_enc = None
-            with self.queue_lock:
-                for rid in self.running_ids:
-                    it = self.items_by_id.get(rid)
-                    if it:
-                        enc = it.get("settings", {}).get("encoder")
-                        if enc == "CPU":
-                            active_enc = "CPU"
-                            break
-                        elif enc == "AppleMediaEngine":
-                            active_enc = "AppleMediaEngine"
-                if not active_enc:
-                    for q in self.queue_items:
-                        if q.get("status") == "queued":
-                            active_enc = q.get("settings", {}).get("encoder")
-                            if active_enc:
-                                break
-            budget = self.get_concurrency_budget(encoder=active_enc)
-            max_units = budget["max_units"]
-            max_8k = budget["max_8k"]
-            max_jobs = budget["max_jobs"]
-
             dead_ids = [iid for iid, p in list(self.active_processes.items()) if p.poll() is not None and iid not in self.retrying_ids]
             for di in dead_ids:
                 if di not in self.running_ids:
                     self.active_processes.pop(di, None)
                     self.suspended_ids.discard(di)
 
-            current_units = 0
-            current_8k = 0
             with self.queue_lock:
-                for rid in list(self.running_ids):
-                    it = self.items_by_id.get(rid)
-                    if it:
-                        w, is8 = it.get("res_weight", 1), it.get("is_8k", False)
-                        current_units += w
-                        if is8:
-                            current_8k += 1
+                stats = self._get_running_pool_stats()
 
             # 1. Suspend excess running jobs if budget is exceeded
-            if len(self.running_ids) > 1:
+            if len(self.running_ids) > 1 and not self._pool_fits(stats):
                 for rid in sorted(list(self.running_ids), reverse=True):
-                    if len(self.running_ids) <= 1:
+                    if len(self.running_ids) <= 1 or self._pool_fits(stats):
                         break
                     with self.queue_lock:
                         it = self.items_by_id.get(rid)
-                        w, is8 = (it.get("res_weight", 1), it.get("is_8k", False)) if it else (1, False)
-                    exceeds = (
-                        (len(self.running_ids) > max_jobs) or
-                        (current_units > max_units) or
-                        (current_8k > max_8k)
-                    )
-                    if exceeds:
-                        proc = self.active_processes.get(rid)
-                        if proc and proc.poll() is None:
-                            safe_killpg(proc, signal.SIGSTOP)
-                        self.running_ids.discard(rid)
-                        self.suspended_ids.add(rid)
-                        self._update_item_hold_clock(rid)
-                        current_units = max(0, current_units - w)
+                        w, is8, enc = (it.get("res_weight", 1), it.get("is_8k", False), it.get("settings", {}).get("encoder", "AppleMediaEngine")) if it else (1, False, "AppleMediaEngine")
+                    proc = self.active_processes.get(rid)
+                    if proc and proc.poll() is None:
+                        safe_killpg(proc, signal.SIGSTOP)
+                    self.running_ids.discard(rid)
+                    self.suspended_ids.add(rid)
+                    self._update_item_hold_clock(rid)
+                    if enc == "CPU":
+                        stats["cpu_units"] = max(0, stats["cpu_units"] - w)
+                        stats["cpu_jobs"] = max(0, stats["cpu_jobs"] - 1)
+                    else:
+                        stats["vt_units"] = max(0, stats["vt_units"] - w)
+                        stats["vt_jobs"] = max(0, stats["vt_jobs"] - 1)
                         if is8:
-                            current_8k = max(0, current_8k - 1)
-                        self.ui_queue.put(("job_end", rid))
-                        pct_val = int(self.last_pct_map.get(rid, 0))
-                        self.update_item_status_ui(rid, "suspended", f"{pct_val}%", refresh_stats=True)
+                            stats["vt_8k"] = max(0, stats["vt_8k"] - 1)
+                    self.ui_queue.put(("job_end", rid))
+                    pct_val = int(self.last_pct_map.get(rid, 0))
+                    self.update_item_status_ui(rid, "suspended", f"{pct_val}%", refresh_stats=True)
 
             # 2. Seamlessly resume suspended jobs if budget allows
             if self.suspended_ids and not self.is_paused and not self.is_idle_paused:
@@ -3529,22 +3550,24 @@ class EncoderApp:
                         it = self.items_by_id.get(wid)
                         if not it:
                             continue
-                        w, is8 = it.get("res_weight", 1), it.get("is_8k", False)
-                    fits = (current_units == 0) or (
-                        (current_units + w <= max_units) and
-                        (current_8k + (1 if is8 else 0) <= max_8k) and
-                        (len(self.running_ids) < max_jobs)
-                    )
-                    if fits:
+                        w = it.get("res_weight", 1)
+                        is8 = it.get("is_8k", False)
+                        enc = it.get("settings", {}).get("encoder", "AppleMediaEngine")
+                    if self._pool_fits(stats, w=w, is8=is8, enc=enc):
                         proc = self.active_processes.get(wid)
                         if proc and proc.poll() is None:
                             safe_killpg(proc, signal.SIGCONT)
                         self.suspended_ids.discard(wid)
                         self._update_item_hold_clock(wid)
                         self.running_ids.add(wid)
-                        current_units += w
-                        if is8:
-                            current_8k += 1
+                        if enc == "CPU":
+                            stats["cpu_units"] += w
+                            stats["cpu_jobs"] += 1
+                        else:
+                            stats["vt_units"] += w
+                            stats["vt_jobs"] += 1
+                            if is8:
+                                stats["vt_8k"] += 1
                         disp_name = it.get("display_name", it.get("filename", f"Item #{wid}"))
                         c_tag = it.get("codec_tag", "HEVC")
                         self.ui_queue.put(("job_start", (wid, disp_name, c_tag)))
@@ -3552,7 +3575,7 @@ class EncoderApp:
                             self.ui_queue.put(("progress", (wid, self.last_progress_map[wid])))
                         pct_val = int(self.last_pct_map.get(wid, 0))
                         self.update_item_status_ui(wid, "encoding", f"{pct_val}%", refresh_stats=True)
-            return current_units, current_8k
+            return stats["vt_units"] + stats["cpu_units"], stats["vt_8k"]
 
     def load_saved_output_dir(self):
         default_dir = os.path.expanduser("~/Desktop")
@@ -7569,30 +7592,7 @@ class EncoderApp:
                     time.sleep(0.3)
                     continue
 
-                active_enc = None
-                with self.process_lock:
-                    running_snapshot = list(self.running_ids)
-                with self.queue_lock:
-                    for rid in running_snapshot:
-                        it = self.items_by_id.get(rid)
-                        if it:
-                            enc = it.get("settings", {}).get("encoder")
-                            if enc == "CPU":
-                                active_enc = "CPU"
-                                break
-                            elif enc == "AppleMediaEngine":
-                                active_enc = "AppleMediaEngine"
-                    if not active_enc:
-                        for q in self.queue_items:
-                            if q.get("status") == "queued":
-                                active_enc = q.get("settings", {}).get("encoder")
-                                if active_enc:
-                                    break
-
-                budget = self.get_concurrency_budget(encoder=active_enc)
-                max_units = budget["max_units"]
-                max_8k = budget["max_8k"]
-                max_jobs = budget["max_jobs"]
+                max_jobs = 1 if getattr(self, "concurrency_mode", "Balanced") == "Sequential" else self.get_concurrency_budget(encoder="AppleMediaEngine")["max_jobs"]
 
                 with self.process_lock:
                     current_units, current_8k = self.rebalance_concurrency()
@@ -7600,7 +7600,7 @@ class EncoderApp:
                 # 3. Launch next queued jobs if resolution budget permits (hold if any job is retrying)
                 now_t = time.time()
                 stagger = 0.8 if current_8k > 0 else 0.2
-                can_launch = (len(self.running_ids) < max_jobs) and (current_units < max_units or current_units == 0)
+                can_launch = (len(self.running_ids) < max_jobs)
                 if can_launch and not self.retrying_ids and not self.suspended_ids and (now_t - getattr(self, "_last_launch_time", 0.0)) >= stagger:
                     # Pre-probe queued candidates outside locks so ffprobe doesn't freeze the GUI
                     probe_count = 0
@@ -7616,28 +7616,24 @@ class EncoderApp:
                         self.get_item_res_weight(cand_probe)
                         probe_count += 1
                         w, is8 = cand_probe.get("res_weight", 1), cand_probe.get("is_8k", False)
-                        fits = (current_units == 0) or (
-                            (current_units + w <= max_units) and
-                            (current_8k + (1 if is8 else 0) <= max_8k) and
-                            (len(self.running_ids) < max_jobs)
-                        )
+                        q_enc = cand_probe.get("settings", {}).get("encoder", "AppleMediaEngine")
+                        with self.process_lock:
+                            with self.queue_lock:
+                                fits = self._pool_fits(self._get_running_pool_stats(), w=w, is8=is8, enc=q_enc)
                         if fits:
                             break
 
                     with self.process_lock:
                         with self.queue_lock:
+                            stats = self._get_running_pool_stats()
                             next_cand = None
                             for q in self.queue_items:
                                 if q["status"] == "queued":
                                     if "res_weight" not in q:
                                         break
                                     w, is8 = q["res_weight"], q.get("is_8k", False)
-                                    fits = (current_units == 0) or (
-                                        (current_units + w <= max_units) and
-                                        (current_8k + (1 if is8 else 0) <= max_8k) and
-                                        (len(self.running_ids) < max_jobs)
-                                    )
-                                    if fits:
+                                    q_enc = q.get("settings", {}).get("encoder", "AppleMediaEngine")
+                                    if self._pool_fits(stats, w=w, is8=is8, enc=q_enc):
                                         next_cand = q
                                         cand_w, cand_is8 = w, is8
                                         break
