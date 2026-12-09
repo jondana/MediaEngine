@@ -1601,6 +1601,19 @@ def get_safe_output_folder(source_dir, dest_root):
             continue
     return base_name
 
+def normalize_audio_choice(val):
+    v = str(val or "Auto").strip()
+    vl = v.lower()
+    if vl in ("none", "no audio", "remove", "remove audio", "mute", "off"):
+        return "Remove Audio"
+    if vl in ("lpcm", "lpcm 24-bit", "lpcm (24-bit)", "pcm", "24-bit lpcm", "24-bit pcm"):
+        return "LPCM (24-bit)"
+    if vl in ("copy", "copy (original)", "passthrough", "original"):
+        return "Copy (Original)"
+    if vl == "aac":
+        return "AAC"
+    return "Auto"
+
 def get_settings_filename_tag(settings):
     if not settings:
         return ""
@@ -1625,6 +1638,15 @@ def get_settings_filename_tag(settings):
     fps_tag = settings.get("framerate", "")
     if fps_tag and fps_tag != "Original":
         parts.append(fps_tag.replace(" ", ""))
+    aud_tag = normalize_audio_choice(settings.get("audio", "Auto"))
+    if aud_tag == "Remove Audio":
+        parts.append("NoAudio")
+    elif aud_tag == "LPCM (24-bit)":
+        parts.append("LPCM")
+    elif aud_tag == "Copy (Original)":
+        parts.append("AudioCopy")
+    elif aud_tag == "AAC":
+        parts.append("AAC")
     q = settings.get("quality")
     if q is not None:
         try:
@@ -2963,6 +2985,15 @@ class QuartzQueueCanvas(tk.Canvas):
             cnt_tag = st.get("container", "")
             if cnt_tag and cnt_tag.upper() in ("MP4", "MOV"):
                 s_parts.append(cnt_tag.upper())
+            aud_tag = normalize_audio_choice(st.get("audio", "Auto"))
+            if aud_tag == "Remove Audio":
+                s_parts.append("No Audio")
+            elif aud_tag == "LPCM (24-bit)":
+                s_parts.append("LPCM")
+            elif aud_tag == "Copy (Original)":
+                s_parts.append("Copy Audio")
+            elif aud_tag == "AAC":
+                s_parts.append("AAC")
             q = st.get("quality")
             if q is not None:
                 try:
@@ -3713,13 +3744,23 @@ class EncoderApp:
                 cnt_v = self.container_var.get()
                 if cnt_v and cnt_v != "Auto":
                     s_parts.append(cnt_v)
+            if hasattr(self, "audio_var"):
+                aud_v = normalize_audio_choice(self.audio_var.get())
+                if aud_v == "Remove Audio":
+                    s_parts.append("No Audio")
+                elif aud_v == "LPCM (24-bit)":
+                    s_parts.append("LPCM")
+                elif aud_v == "Copy (Original)":
+                    s_parts.append("Copy Audio")
+                elif aud_v == "AAC":
+                    s_parts.append("AAC")
             if hasattr(self, "quality_slider"):
                 q = int(round(float(self.quality_slider.get())))
                 s_parts.append(f"Q{q}" if enc == "AppleMediaEngine" else f"CRF {q}")
             if hasattr(self, "denoise_var"):
                 dv = self.denoise_var.get()
-                if dv == "Denoise: Light": s_parts.append("NR-L")
-                elif dv == "Denoise: Full": s_parts.append("NR")
+                if dv in ("Light", "Denoise: Light"): s_parts.append("NR-L")
+                elif dv in ("Full", "Denoise: Full"): s_parts.append("NR")
             return " • ".join(s_parts)
         except Exception:
             return ""
@@ -3936,23 +3977,23 @@ class EncoderApp:
         self.apply_settings_to_selected()
 
     def _denoise_val_to_label(self, val):
-        if val in ("light", "Denoise: Light"):
-            return "Denoise: Light"
-        elif val in (True, "full", "Denoise: Full", "standard"):
-            return "Denoise: Full"
-        return "Denoise: Off"
+        if val in ("light", "Light", "Denoise: Light"):
+            return "Light"
+        elif val in (True, "full", "Full", "Denoise: Full", "standard"):
+            return "Full"
+        return "Off"
 
     def _denoise_label_to_val(self, lbl):
-        if lbl == "Denoise: Light":
+        if lbl in ("Light", "Denoise: Light"):
             return "light"
-        elif lbl == "Denoise: Full":
+        elif lbl in ("Full", "Denoise: Full"):
             return True
         return False
 
     def _style_denoise_menu(self):
         if not hasattr(self, "denoise_cb") or not hasattr(self, "denoise_var"):
             return
-        is_on = (self.denoise_var.get() != "Denoise: Off")
+        is_on = (self.denoise_var.get() not in ("Off", "Denoise: Off"))
         self.denoise_cb.configure(
             fg_color=ULTRA_BG if is_on else "#1a1a1a",
             button_color=ULTRA_BORDER if is_on else "#242424",
@@ -4382,6 +4423,50 @@ class EncoderApp:
         )
         self.container_cb.pack(side="left", fill="x", expand=True)
 
+        # Row 2.6: Audio & Denoise
+        r_audio = ctk.CTkFrame(self.settings_body, fg_color="transparent")
+        r_audio.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(r_audio, text="Audio", width=65, anchor="w", font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold")).pack(side="left")
+        self.audio_var = ctk.StringVar(value="Auto")
+        self.audio_cb = ctk.CTkOptionMenu(
+            r_audio, values=["Auto", "AAC", "LPCM (24-bit)", "Copy (Original)", "Remove Audio"],
+            variable=self.audio_var, command=lambda v: self.mark_custom_settings(),
+            width=155, height=30, corner_radius=8, fg_color="#1a1a1a", button_color="#242424", button_hover_color="#2e2e2e",
+            font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold"), dropdown_font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold")
+        )
+        self.audio_cb.pack(side="left", padx=(0, 10))
+
+        ctk.CTkLabel(r_audio, text="Denoise", width=60, anchor="w", font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold")).pack(side="left")
+        self.denoise_var = ctk.StringVar(value="Full")
+        self.denoise_cb = ctk.CTkOptionMenu(
+            r_audio, values=["Off", "Light", "Full"],
+            variable=self.denoise_var, command=self.on_denoise_change,
+            width=105, height=30, corner_radius=8,
+            fg_color=ULTRA_BG, button_color=ULTRA_BORDER, button_hover_color=ULTRA_BG_HOVER,
+            text_color=ULTRA_TEXT,
+            font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold"),
+            dropdown_font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold")
+        )
+        self.denoise_cb.pack(side="left", padx=(0, 10))
+
+        self.cb_tag_settings = ctk.CTkCheckBox(
+            r_audio, text="Append Settings",
+            font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            fg_color=ULTRA_BG,
+            hover_color=ULTRA_BG_HOVER,
+            border_color=ULTRA_BORDER,
+            checkmark_color=ULTRA_TEXT,
+            corner_radius=4,
+            width=18, height=18, checkbox_width=18, checkbox_height=18,
+            command=self.toggle_tag_settings
+        )
+        if getattr(self, "tag_settings", False):
+            self.cb_tag_settings.select()
+        else:
+            self.cb_tag_settings.deselect()
+        self.cb_tag_settings.pack(side="right")
+
         # Row 3: Quality
         r_quality = ctk.CTkFrame(self.settings_body, fg_color="transparent")
         r_quality.pack(fill="x", padx=14, pady=3)
@@ -4446,36 +4531,8 @@ class EncoderApp:
         ctk.CTkLabel(r4, text="Output", width=65, anchor="w", font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold")).pack(side="left")
         self.dest_var = ctk.StringVar(value=self.load_saved_output_dir())
         self.dest_var.trace_add("write", self._debounce_dest_change)
-        self.cb_tag_settings = ctk.CTkCheckBox(
-            r4, text="Append Settings",
-            font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
-            text_color=TEXT_PRIMARY,
-            fg_color=ULTRA_BG,
-            hover_color=ULTRA_BG_HOVER,
-            border_color=ULTRA_BORDER,
-            checkmark_color=ULTRA_TEXT,
-            corner_radius=4,
-            width=18, height=18, checkbox_width=18, checkbox_height=18,
-            command=self.toggle_tag_settings
-        )
-        if getattr(self, "tag_settings", False):
-            self.cb_tag_settings.select()
-        else:
-            self.cb_tag_settings.deselect()
-        self.cb_tag_settings.pack(side="right")
-        self.denoise_var = ctk.StringVar(value="Denoise: Full")
-        self.denoise_cb = ctk.CTkOptionMenu(
-            r4, values=["Denoise: Off", "Denoise: Light", "Denoise: Full"],
-            variable=self.denoise_var, command=self.on_denoise_change,
-            width=132, height=30, corner_radius=8,
-            fg_color=ULTRA_BG, button_color=ULTRA_BORDER, button_hover_color=ULTRA_BG_HOVER,
-            text_color=ULTRA_TEXT,
-            font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
-            dropdown_font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold")
-        )
-        self.denoise_cb.pack(side="right", padx=(0, 10))
         browse_btn = ctk.CTkButton(r4, text="Browse", width=66, height=30, corner_radius=8, fg_color=NEUTRAL_BTN, hover_color=NEUTRAL_BTN_HOVER, font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold"), command=self.browse_dest)
-        browse_btn.pack(side="right", padx=(0, 10))
+        browse_btn.pack(side="right")
         self.dest_entry = ctk.CTkEntry(r4, textvariable=self.dest_var, height=30, corner_radius=8, fg_color="#1a1a1a", border_width=0, font=ctk.CTkFont(family="SF Pro Text", size=13))
         self.dest_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.dest_entry.bind("<FocusOut>", self._on_dest_changed, add="+")
@@ -6064,7 +6121,10 @@ class EncoderApp:
                 self.current_container = c_disp
                 if hasattr(self, "container_var"):
                     self.container_var.set(c_disp)
-                self.current_audio = p.get("audio", "Auto")
+                a_val = normalize_audio_choice(p.get("audio", "Auto"))
+                self.current_audio = a_val
+                if hasattr(self, "audio_var"):
+                    self.audio_var.set(a_val)
                 self.codec_var.set(p.get("codec", "HEVC (H.265)"))
                 if hasattr(self, "denoise_var"):
                     p_denoise = p.get("denoise", name in ("Log Footage", "Non-Log Footage"))
@@ -6234,7 +6294,7 @@ class EncoderApp:
         dest_dir = self.dest_var.get().strip() or os.path.expanduser("~/Desktop")
         preset_name = self.preset_var.get() if hasattr(self, "preset_var") else "Log Footage"
         cur_container = self.container_var.get() if hasattr(self, "container_var") else getattr(self, "current_container", "Auto")
-        cur_audio = "LPCM 24-bit" if cur_container == "MOV" else ("AAC" if cur_container == "MP4" else "Auto")
+        cur_audio = normalize_audio_choice(self.audio_var.get()) if hasattr(self, "audio_var") else ("LPCM (24-bit)" if cur_container == "MOV" else ("AAC" if cur_container == "MP4" else "Auto"))
         return {
             "dest_dir": os.path.expanduser(dest_dir),
             "preset": preset_name,
@@ -6925,6 +6985,9 @@ class EncoderApp:
                 if "container" in st and hasattr(self, "container_var"):
                     c_v = st.get("container", "Auto")
                     self.container_var.set(c_v if c_v in self.container_cb.cget("values") else "Auto")
+                if hasattr(self, "audio_var"):
+                    a_v = normalize_audio_choice(st.get("audio", "Auto"))
+                    self.audio_var.set(a_v if a_v in self.audio_cb.cget("values") else "Auto")
 
                 q_val = int(st.get("quality", 69))
                 q_enc = st.get("quality_encoder", e_val)
@@ -6983,6 +7046,9 @@ class EncoderApp:
             if hasattr(self, "container_var"):
                 c_v = st.get("container", "Auto")
                 self.container_var.set(c_v if c_v in self.container_cb.cget("values") else "Auto")
+            if hasattr(self, "audio_var"):
+                a_v = normalize_audio_choice(st.get("audio", "Auto"))
+                self.audio_var.set(a_v if a_v in self.audio_cb.cget("values") else "Auto")
             q_val = int(st.get("quality", 69))
             if e_val == "AppleMediaEngine":
                 self.last_vt_quality = max(1, min(100, q_val))
@@ -7365,7 +7431,10 @@ class EncoderApp:
         except Exception:
             return False, set(), ""
 
-    def get_audio_args(self, filepath, probe_data=None, keep_pcm=False, drop_indices=None):
+    def get_audio_args(self, filepath, probe_data=None, keep_pcm=False, drop_indices=None, audio_mode="Auto", out_ext=".mp4"):
+        audio_mode = normalize_audio_choice(audio_mode)
+        if audio_mode == "Remove Audio":
+            return ["-an"]
         data = probe_data if (probe_data and probe_data.get("streams")) else self.probe_media_file(filepath)
         streams = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
         if not hasattr(self, "_decodable_audio_codecs"):
@@ -7422,7 +7491,23 @@ class EncoderApp:
                 except (ValueError, TypeError):
                     is_zero_start = False
             args.extend(["-map", f"0:{s_idx}"])
-            if keep_pcm and ("pcm" in codec or codec in ("wav", "aiff")):
+            if audio_mode == "LPCM (24-bit)":
+                pcm_target = "pcm_s16le" if ("pcm" in codec and "16" in codec and "24" not in codec and "32" not in codec) else "pcm_s24le"
+                args.extend([f"-c:a:{out_a_idx}", pcm_target])
+            elif audio_mode == "Copy (Original)":
+                if out_ext == ".mp4" and ("pcm" in codec or codec in ("wav", "aiff")):
+                    self.append_log(f"ℹ️ [AUDIO] Source PCM stream #{s_idx} is incompatible with MP4 container in '{os.path.basename(filepath)}'. Compressing to AAC.\n")
+                    needs_downmix = (ch > 8) or (ch > 2 and ch_layout not in std_aac_layouts)
+                    args.extend([f"-c:a:{out_a_idx}", "aac"])
+                    if needs_downmix:
+                        args.extend([f"-ac:a:{out_a_idx}", "2", f"-b:a:{out_a_idx}", "256k"])
+                    else:
+                        args.extend([f"-b:a:{out_a_idx}", br])
+                    if sr > 96000 or sr < 8000:
+                        args.extend([f"-ar:a:{out_a_idx}", "48000"])
+                else:
+                    args.extend([f"-c:a:{out_a_idx}", "copy"])
+            elif keep_pcm and ("pcm" in codec or codec in ("wav", "aiff")):
                 pcm_target = "pcm_s16le" if ("16" in codec and "24" not in codec and "32" not in codec) else "pcm_s24le"
                 args.extend([f"-c:a:{out_a_idx}", pcm_target])
             elif codec == "aac" and is_zero_start and is_bmff_src:
@@ -7871,43 +7956,79 @@ class EncoderApp:
                     else: profile_str, pix_fmt_str = "main", "yuv420p"
 
             has_pcm_audio = any("pcm" in str(s.get("codec_name", "")).lower() or str(s.get("codec_name", "")).lower() in ("wav", "aiff") for s in probe.get("streams", []) if s.get("codec_type") == "audio")
+            has_any_audio = any(s.get("codec_type") == "audio" for s in probe.get("streams", []))
             preset_name = settings.get("preset", "")
             container_mode = str(settings.get("container", "Auto")).strip().upper()
+            audio_mode = normalize_audio_choice(settings.get("audio", "Auto"))
             drop_audio_indices = set()
 
-            if container_mode == "MP4":
-                if has_alpha and not is_h264:
-                    self.append_log(f"ℹ️ [CONTAINER] Alpha channel transparency detected in '{display_name}'. Retaining .mov container to preserve alpha.\n")
+            if audio_mode == "Remove Audio":
+                keep_lpcm = False
+                if container_mode == "MOV" or (has_alpha and not is_h264):
+                    if container_mode == "MP4" and has_alpha and not is_h264:
+                        self.append_log(f"ℹ️ [CONTAINER] Alpha channel transparency detected in '{display_name}'. Retaining .mov container to preserve alpha.\n")
                     out_ext = ".mov"
-                    keep_lpcm = False
                 else:
                     out_ext = ".mp4"
-                    keep_lpcm = False
-            elif container_mode == "MOV":
-                out_ext = ".mov"
-                keep_lpcm = has_pcm_audio
-            else:
-                # Auto (Smart) mode:
-                # Retains MOV with uncompressed 24-bit PCM for Log/Master workflows when 4-ch audio is distinct,
-                # or drops duplicate/silent backup channels and compresses to AAC (.mp4) on B-roll.
-                is_master_wf = (preset_name == "Log Footage") or ("4:2:2" in chroma_choice)
-                if has_alpha and not is_h264:
+            elif audio_mode == "LPCM (24-bit)":
+                keep_lpcm = has_any_audio
+                if container_mode == "MP4" and has_any_audio:
+                    self.append_log(f"ℹ️ [CONTAINER] LPCM (24-bit) audio requires .mov container for '{display_name}'. Using .mov.\n")
+                out_ext = ".mov" if (has_any_audio or container_mode == "MOV" or (has_alpha and not is_h264)) else ".mp4"
+            elif audio_mode == "Copy (Original)":
+                keep_lpcm = False
+                if container_mode == "MP4":
+                    if has_alpha and not is_h264:
+                        self.append_log(f"ℹ️ [CONTAINER] Alpha channel transparency detected in '{display_name}'. Retaining .mov container to preserve alpha.\n")
+                        out_ext = ".mov"
+                    else:
+                        out_ext = ".mp4"
+                elif container_mode == "MOV":
                     out_ext = ".mov"
-                    keep_lpcm = False
-                elif has_pcm_audio and is_master_wf:
-                    is_dup, drop_audio_indices, dedup_reason = self.analyze_pcm_audio_tracks(f, probe_data=probe, duration=duration)
-                    if is_dup:
+                else:
+                    out_ext = ".mov" if ((has_alpha and not is_h264) or has_pcm_audio) else ".mp4"
+            elif audio_mode == "AAC":
+                keep_lpcm = False
+                if container_mode == "MOV" or (has_alpha and not is_h264):
+                    if container_mode == "MP4" and has_alpha and not is_h264:
+                        self.append_log(f"ℹ️ [CONTAINER] Alpha channel transparency detected in '{display_name}'. Retaining .mov container to preserve alpha.\n")
+                    out_ext = ".mov"
+                else:
+                    out_ext = ".mp4"
+            else:
+                if container_mode == "MP4":
+                    if has_alpha and not is_h264:
+                        self.append_log(f"ℹ️ [CONTAINER] Alpha channel transparency detected in '{display_name}'. Retaining .mov container to preserve alpha.\n")
+                        out_ext = ".mov"
+                        keep_lpcm = False
+                    else:
                         out_ext = ".mp4"
                         keep_lpcm = False
-                        self.append_log(f"ℹ️ [AUDIO-DEDUP] {dedup_reason} in '{display_name}'. Dropping duplicate/silent tracks and compressing to AAC (.mp4).\n")
-                    else:
-                        out_ext = ".mov"
-                        keep_lpcm = True
-                        if dedup_reason:
-                            self.append_log(f"ℹ️ [AUDIO-MASTER] Distinct 4-ch audio detected in '{display_name}'. Preserving 24-bit LPCM (.mov).\n")
+                elif container_mode == "MOV":
+                    out_ext = ".mov"
+                    keep_lpcm = has_pcm_audio
                 else:
-                    out_ext = ".mp4"
-                    keep_lpcm = False
+                    # Auto (Smart) mode:
+                    # Retains MOV with uncompressed 24-bit PCM for Log/Master workflows when 4-ch audio is distinct,
+                    # or drops duplicate/silent backup channels and compresses to AAC (.mp4) on B-roll.
+                    is_master_wf = (preset_name == "Log Footage") or ("4:2:2" in chroma_choice)
+                    if has_alpha and not is_h264:
+                        out_ext = ".mov"
+                        keep_lpcm = False
+                    elif has_pcm_audio and is_master_wf:
+                        is_dup, drop_audio_indices, dedup_reason = self.analyze_pcm_audio_tracks(f, probe_data=probe, duration=duration)
+                        if is_dup:
+                            out_ext = ".mp4"
+                            keep_lpcm = False
+                            self.append_log(f"ℹ️ [AUDIO-DEDUP] {dedup_reason} in '{display_name}'. Dropping duplicate/silent tracks and compressing to AAC (.mp4).\n")
+                        else:
+                            out_ext = ".mov"
+                            keep_lpcm = True
+                            if dedup_reason:
+                                self.append_log(f"ℹ️ [AUDIO-MASTER] Distinct 4-ch audio detected in '{display_name}'. Preserving 24-bit LPCM (.mov).\n")
+                    else:
+                        out_ext = ".mp4"
+                        keep_lpcm = False
             folder_info = current_item.get("folder_info")
             if folder_info:
                 with RESERVED_PATHS_LOCK:
@@ -7924,7 +8045,7 @@ class EncoderApp:
             with self.process_lock:
                 self.active_output_files[item_id] = (temp_out_file, lock_file)
 
-            audio_args = self.get_audio_args(f, probe_data=probe, keep_pcm=keep_lpcm, drop_indices=drop_audio_indices)
+            audio_args = self.get_audio_args(f, probe_data=probe, keep_pcm=keep_lpcm, drop_indices=drop_audio_indices, audio_mode=audio_mode, out_ext=out_ext)
             if not audio_args:
                 audio_args = ["-map", "0:a?", "-c:a", "copy"]
             subtitle_args = self.get_subtitle_args(f, probe_data=probe)
@@ -8166,7 +8287,7 @@ class EncoderApp:
             self.update_item_status_ui(item_id, "encoding", "0%", refresh_stats=True)
             res_lbl = get_common_resolution_label(width, height).strip(" ()") or f"{width}x{height}"
             enc_name = "AppleMediaEngine" if is_videotoolbox else "CPU (Software)"
-            audio_tag_str = "24-Bit LPCM" if keep_lpcm else ("AAC" if audio_args else "None")
+            audio_tag_str = "Removed (No Audio)" if audio_mode == "Remove Audio" else ("24-Bit LPCM" if keep_lpcm else ("Copy (Original)" if audio_mode == "Copy (Original)" else ("AAC" if (audio_args and audio_args != ["-an"]) else "None")))
             scale_log = f" • Scale: {target_w}x{target_h} [Lanczos]" if (target_w and target_h and target_w != disp_w) else ""
             dn_desc = "Light (Fast)" if denoise_mode == "light" else "Full (Fast)"
             denoise_log = f" • Denoise: {dn_desc} Motion-Safe Shadow Stabilization + Chroma Diffusion (C-Log Optimized)" if is_adaptive_denoise and not has_alpha else ""
