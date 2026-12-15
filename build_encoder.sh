@@ -657,6 +657,19 @@ def get_default_presets():
             "quality_encoder": "AppleMediaEngine",
             "audio": "AAC"
         },
+        "Alpha Split (Fill + Matte)": {
+            "codec": "HEVC (H.265)",
+            "encoder": "AppleMediaEngine",
+            "chroma": chroma,
+            "resolution": "Original",
+            "framerate": "Original",
+            "container": "MOV",
+            "quality": "72",
+            "quality_encoder": "AppleMediaEngine",
+            "audio": "Copy (Original)",
+            "denoise": False,
+            "alpha_split": True
+        },
         "Custom": {
             "codec": "HEVC (H.265)",
             "encoder": "AppleMediaEngine",
@@ -3012,6 +3025,8 @@ class QuartzQueueCanvas(tk.Canvas):
                 s_parts.append("NR-L")
             elif dn:
                 s_parts.append("NR")
+            if st.get("alpha_split") or st.get("preset") == "Alpha Split (Fill + Matte)":
+                s_parts.append("Fill+Matte")
         settings_str = " • ".join(s_parts)
 
         done_str = item.get("done_stats", "") if status == "completed" else ""
@@ -3761,6 +3776,8 @@ class EncoderApp:
                 dv = self.denoise_var.get()
                 if dv in ("Light", "Denoise: Light"): s_parts.append("NR-L")
                 elif dv in ("Full", "Denoise: Full"): s_parts.append("NR")
+            if hasattr(self, "preset_var") and (self.preset_var.get() == "Alpha Split (Fill + Matte)" or self.presets.get(self.preset_var.get(), {}).get("alpha_split", False)):
+                s_parts.append("Fill+Matte")
             return " • ".join(s_parts)
         except Exception:
             return ""
@@ -6310,7 +6327,8 @@ class EncoderApp:
             "speed": "fast",
             "concurrency": getattr(self, "concurrency_mode", "Balanced"),
             "tag_settings": bool(getattr(self, "tag_settings", False)),
-            "denoise": self._denoise_label_to_val(self.denoise_var.get()) if hasattr(self, "denoise_var") else (preset_name in ("Log Footage", "Non-Log Footage"))
+            "denoise": self._denoise_label_to_val(self.denoise_var.get()) if hasattr(self, "denoise_var") else (preset_name in ("Log Footage", "Non-Log Footage")),
+            "alpha_split": (preset_name == "Alpha Split (Fill + Matte)") or bool(self.presets.get(preset_name, {}).get("alpha_split", False))
         }
 
     def save_queue_state(self):
@@ -7827,6 +7845,7 @@ class EncoderApp:
         display_name = current_item.get("display_name", base_name)
         rel_dir = current_item.get("rel_dir", "")
         proc, lock_file, out_file, temp_out_file = None, None, None, None
+        matte_lock_file, matte_out_file, temp_matte_out_file = None, None, None
         exit_code = 1
         is_cancelled = False
 
@@ -7898,8 +7917,17 @@ class EncoderApp:
                     target_h = int(round(disp_h * scale_f / 2.0)) * 2
 
             has_alpha = any(a in pix_fmt_in for a in ("yuva", "rgba", "bgra", "argb", "abgr", "gbrpa", "gbrap", "ya8", "ya16"))
+            preset_name = settings.get("preset", "")
+            want_alpha_split = (preset_name == "Alpha Split (Fill + Matte)") or bool(settings.get("alpha_split", False))
+            is_alpha_split = has_alpha and want_alpha_split
+            if want_alpha_split and not has_alpha:
+                self.append_log(f"ℹ️ [ALPHA SPLIT] No alpha channel found in '{display_name}'. Encoding as standard single file.\n")
+            if is_alpha_split and is_h264:
+                self.append_log(f"ℹ️ [ALPHA SPLIT] Routing '{display_name}' to 10-bit HEVC for Fill + Matte split.\n")
+                is_h264 = False
+                codec_choice = "HEVC (H.265)"
 
-            if has_alpha and (not is_videotoolbox or is_h264):
+            if has_alpha and not is_alpha_split and (not is_videotoolbox or is_h264):
                 self.append_log(f"⚠️ [NOTICE] Alpha channel (transparency) detected in '{display_name}'. CPU / H.264 encoders do not support alpha transparency; automatically routing to AppleMediaEngine (hevc_videotoolbox) to preserve alpha.\n")
                 is_videotoolbox = True
                 is_h264 = False
@@ -7937,7 +7965,7 @@ class EncoderApp:
                 if is_h264: codec_name, profile_str, pix_fmt_str = "h264_videotoolbox", "high", "nv12"
                 else:
                     codec_name = "hevc_videotoolbox"
-                    if has_alpha: profile_str, pix_fmt_str = None, "bgra"
+                    if has_alpha and not is_alpha_split: profile_str, pix_fmt_str = None, "bgra"
                     elif "4:2:2" in chroma_choice and check_vt_422_support(): profile_str, pix_fmt_str = "main42210", "p210le"
                     elif "10-Bit" in chroma_choice: profile_str, pix_fmt_str = "main10", "p010le"
                     else: profile_str, pix_fmt_str = "main", "nv12"
@@ -7949,7 +7977,7 @@ class EncoderApp:
                     profile_str, pix_fmt_str = "high", "yuv420p"
                 else:
                     codec_name = "libx265"
-                    if has_alpha:
+                    if has_alpha and not is_alpha_split:
                         self.append_log(f"⚠️ [WARNING] libx265 cannot encode alpha channel for '{display_name}'. Alpha will be stripped to black.\n")
                     if "4:2:2" in chroma_choice: profile_str, pix_fmt_str = "main422-10", "yuv422p10le"
                     elif "10-Bit" in chroma_choice: profile_str, pix_fmt_str = "main10", "yuv420p10le"
@@ -8040,10 +8068,19 @@ class EncoderApp:
                 rel_dir = safe_top if not sub_rel else os.path.join(safe_top, sub_rel)
             settings_tag = get_settings_filename_tag(settings) if settings.get("tag_settings", False) else ""
             should_replace = bool(current_item.get("replace_corrupt") or (folder_info and folder_info.get("resumed")))
-            out_file, lock_file = generate_safe_output_path(f, dest_dir, rel_dir=rel_dir, ext=out_ext, suffix=settings_tag, replace_corrupt=should_replace)
-            temp_out_file = os.path.join(os.path.dirname(out_file), f".partial_{os.path.basename(out_file)}")
-            with self.process_lock:
-                self.active_output_files[item_id] = (temp_out_file, lock_file)
+            if is_alpha_split:
+                out_file, lock_file = generate_safe_output_path(f, dest_dir, rel_dir=rel_dir, ext=f"_Fill{out_ext}", suffix=settings_tag, replace_corrupt=should_replace)
+                matte_out_file, matte_lock_file = generate_safe_output_path(f, dest_dir, rel_dir=rel_dir, ext=f"_Matte{out_ext}", suffix=settings_tag, replace_corrupt=should_replace)
+                temp_out_file = os.path.join(os.path.dirname(out_file), f".partial_{os.path.basename(out_file)}")
+                temp_matte_out_file = os.path.join(os.path.dirname(matte_out_file), f".partial_{os.path.basename(matte_out_file)}")
+                with self.process_lock:
+                    self.active_output_files[item_id] = (temp_out_file, lock_file)
+                    self.active_output_files[f"{item_id}_matte"] = (temp_matte_out_file, matte_lock_file)
+            else:
+                out_file, lock_file = generate_safe_output_path(f, dest_dir, rel_dir=rel_dir, ext=out_ext, suffix=settings_tag, replace_corrupt=should_replace)
+                temp_out_file = os.path.join(os.path.dirname(out_file), f".partial_{os.path.basename(out_file)}")
+                with self.process_lock:
+                    self.active_output_files[item_id] = (temp_out_file, lock_file)
 
             audio_args = self.get_audio_args(f, probe_data=probe, keep_pcm=keep_lpcm, drop_indices=drop_audio_indices, audio_mode=audio_mode, out_ext=out_ext)
             if not audio_args:
@@ -8248,7 +8285,7 @@ class EncoderApp:
                 vf_filters.append(f"tpad=stop_mode=clone:stop_duration={tail_pad:.3f}")
                 self.append_log(f"ℹ️ [AV-SYNC] Video stream ({v_stream_dur:.2f}s) is shorter than audio ({duration:.2f}s). Padded tail by {tail_pad:.2f}s with cloned frames.\n")
 
-            if has_alpha:
+            if has_alpha and not is_alpha_split:
                 fmt_tags = {str(k).lower(): str(v).lower() for k, v in probe.get("format", {}).get("tags", {}).items()}
                 v_s0 = next((s for s in probe.get("streams", []) if s.get("codec_type") == "video"), {})
                 v_tags = {str(k).lower(): str(v).lower() for k, v in v_s0.get("tags", {}).items()}
@@ -8270,7 +8307,7 @@ class EncoderApp:
                 else:
                     self.append_log(f"ℹ️ [INFO] Input '{display_name}' has premultiplied alpha (alpha_mode: {alpha_mode_raw}). Omitting premultiply filter.\n")
                 vf_filters.append(f"format={pix_fmt_str}")
-            else:
+            elif not is_alpha_split:
                 if not vf_filters or not vf_filters[-1].startswith("setparams="):
                     sp_parts = [f"range={range_ff}"]
                     if ff_prim: sp_parts.append(f"color_primaries={ff_prim}")
@@ -8280,7 +8317,8 @@ class EncoderApp:
 
             hdr_tag = " [HDR]" if (is_pq or is_hlg or master_display_str) else ""
             cap_info = f"CQ:{q_val}" if is_videotoolbox else f"CRF:{q_val}"
-            codec_tag = f"{codec_name}{hdr_tag}"
+            split_tag = " [Fill+Matte]" if is_alpha_split else ""
+            codec_tag = f"{codec_name}{split_tag}{hdr_tag}"
             current_item["codec_tag"] = codec_tag
 
             self.ui_queue.put(("job_start", (item_id, display_name, codec_tag)))
@@ -8295,7 +8333,7 @@ class EncoderApp:
                 f"\n▶ [START] {display_name}\n"
                 f"  • Settings: {codec_choice} ({enc_name}) • {chroma_choice} • {cap_info}{scale_log}{denoise_log} • Audio: {audio_tag_str}\n"
                 f"  • Source:   {width}x{height} ({res_lbl}) @ {orig_fps:.2f} fps • {format_time_duration(duration, duration >= 3600)}\n"
-                f"  • Output:   {out_file}\n"
+                + (f"  • Output:   {out_file}\n  • Matte:    {matte_out_file}\n" if is_alpha_split else f"  • Output:   {out_file}\n")
             )
 
             has_video = (width > 0 and height > 0)
@@ -8336,13 +8374,27 @@ class EncoderApp:
             else:
                 budget = self.get_concurrency_budget(encoder=encoder_choice)
                 threads_per_proc = str(max(2, total_cpus // max(1, budget["max_jobs"])))
-            v_map_args = ["-map", "0:V:0?"] if has_video else ["-vn"]
+            fc_args = []
+            if is_alpha_split and has_video:
+                v_idx = v_s0_probe.get("index", 0) if v_s0_probe else 0
+                pre_chain = (",".join(vf_filters) + ",") if vf_filters else ""
+                matte_pix_fmt = "p010le" if is_videotoolbox else "yuv420p10le"
+                fc_str = (
+                    f"[0:{v_idx}]{pre_chain}split=2[v_fill_in][v_matte_in];"
+                    f"[v_fill_in]format={pix_fmt_str}[v_fill];"
+                    f"[v_matte_in]alphaextract,scale=in_range=full:out_range=tv,format={matte_pix_fmt}[v_matte]"
+                )
+                fc_args = ["-filter_complex", fc_str]
+                v_map_args = ["-map", "[v_fill]"]
+            else:
+                v_map_args = ["-map", "0:V:0?"] if has_video else ["-vn"]
+
             cmd.extend([
                 "-threads", threads_per_proc,
                 "-filter_threads", threads_per_proc,
                 "-filter_complex_threads", threads_per_proc,
                 "-i", f
-            ] + v_map_args + [
+            ] + fc_args + v_map_args + [
                 "-map", "-0:d?", "-map", "-0:t?",
                 "-map_metadata", "0:g", "-ignore_unknown", "-avoid_negative_ts", "auto",
             ] + (["-metadata", f"creation_time={v_s0_probe['tags']['creation_time']}"] if (v_s0_probe and (v_s0_probe.get("tags") or {}).get("creation_time") and not (probe.get("format", {}).get("tags") or {}).get("creation_time")) else []) + [
@@ -8351,31 +8403,35 @@ class EncoderApp:
             cmd.extend(audio_args)
             cmd.extend(subtitle_args)
 
+            tc_args = []
+            vt_extra = []
+            movflags_str = "+faststart+use_metadata_tags+write_colr"
             if has_video:
                 if timecode:
                     tc_str = str(timecode).strip()
                     if ";" in tc_str and not (29.9 < fps < 29.99 or 59.9 < fps < 59.98): tc_str = tc_str.replace(";", ":")
-                    if re.match(r"^\d{2}:\d{2}:\d{2}[:;]\d{2}$", tc_str): cmd.extend(["-timecode", tc_str])
+                    if re.match(r"^\d{2}:\d{2}:\d{2}[:;]\d{2}$", tc_str):
+                        tc_args = ["-timecode", tc_str]
+                        cmd.extend(tc_args)
 
                 cmd.extend(["-sws_flags", "lanczos+accurate_rnd+full_chroma_int"])
-                if vf_filters: cmd.extend(["-vf", ",".join(vf_filters)])
+                if vf_filters and not is_alpha_split: cmd.extend(["-vf", ",".join(vf_filters)])
 
                 cmd.extend(["-c:v", codec_name])
                 if profile_str: cmd.extend(["-profile:v", profile_str])
                 cmd.extend(["-pix_fmt", pix_fmt_str, "-fps_mode:v", "cfr"])
-                if not has_alpha and "4:2:2" not in chroma_choice: cmd.extend(["-chroma_sample_location", "topleft" if wide_or_hdr else "left"])
-                if not (has_alpha and is_videotoolbox):
+                if (is_alpha_split or not has_alpha) and "4:2:2" not in chroma_choice: cmd.extend(["-chroma_sample_location", "topleft" if wide_or_hdr else "left"])
+                if is_alpha_split or not (has_alpha and is_videotoolbox):
                     cmd.extend(["-color_range", range_ff])
                     if ff_space: cmd.extend(["-colorspace", ff_space])
                     if ff_prim: cmd.extend(["-color_primaries", ff_prim])
                     if ff_trc: cmd.extend(["-color_trc", ff_trc])
 
                 v_tag = "avc1" if is_h264 else "hvc1"
-                tag_args = ["-tag:v", v_tag, "-vtag", v_tag] if has_alpha else ["-tag:v", v_tag]
-                movflags_str = "+faststart+use_metadata_tags+write_colr"
+                tag_args = ["-tag:v", v_tag, "-vtag", v_tag] if (has_alpha and not is_alpha_split) else ["-tag:v", v_tag]
                 if is_videotoolbox:
                     cmd.extend(["-allow_sw", "1"])
-                    if has_alpha:
+                    if has_alpha and not is_alpha_split:
                         cmd.extend(["-alpha_quality", "0.75"])
                     vt_extra = (
                         (["-spatial_aq", "1"] if check_vt_spatial_aq_support() else []) +
@@ -8405,12 +8461,53 @@ class EncoderApp:
 
             cmd.append(temp_out_file)
 
+            if is_alpha_split and has_video and temp_matte_out_file:
+                matte_q = min(100, max(q_val, 75)) if is_videotoolbox else max(0, min(q_val, 16))
+                cmd.extend([
+                    "-map", "[v_matte]",
+                    "-map_metadata", "0:g", "-ignore_unknown", "-avoid_negative_ts", "auto",
+                    "-threads", threads_per_proc,
+                    "-an",
+                ])
+                if tc_args: cmd.extend(tc_args)
+                cmd.extend(["-sws_flags", "lanczos+accurate_rnd+full_chroma_int"])
+                if is_videotoolbox:
+                    cmd.extend([
+                        "-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le",
+                        "-fps_mode:v", "cfr", "-color_range", "tv",
+                        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                        "-allow_sw", "1", "-q:v", str(matte_q),
+                    ] + vt_extra + [
+                        "-g", str(gop_size), "-tag:v", "hvc1", "-movflags", movflags_str, "-strict", "experimental"
+                    ])
+                else:
+                    matte_x265_opts = [
+                        "sao=0", "aq-mode=3", "aq-strength=0.8", "rc-lookahead=25", "deblock=-1,-1",
+                        "psy-rd=1.5", "psy-rdoq=1.0", f"keyint={gop_size}", f"min-keyint={min_keyint}",
+                        "range=limited", "repeat-headers=1", f"pools={threads_per_proc}",
+                        f"frame-threads={min(int(threads_per_proc), 4)}",
+                        "colorprim=1", "transfer=1", "colormatrix=1"
+                    ]
+                    cmd.extend([
+                        "-c:v", "libx265", "-profile:v", "main10", "-pix_fmt", "yuv420p10le",
+                        "-fps_mode:v", "cfr", "-color_range", "tv",
+                        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                        "-crf", str(matte_q), "-preset", speed_preset,
+                        "-g", str(gop_size), "-keyint_min", str(min_keyint),
+                        "-x265-params", ":".join(matte_x265_opts),
+                        "-tag:v", "hvc1", "-movflags", movflags_str, "-strict", "experimental"
+                    ])
+                cmd.append(temp_matte_out_file)
+
             exit_code = 1
             stderr_dump = ""
             is_cancelled = False
 
             for attempt in range(4):
                 if attempt > 0:
+                    if temp_matte_out_file and os.path.exists(temp_matte_out_file):
+                        try: os.remove(temp_matte_out_file)
+                        except OSError: pass
                     self.last_pct_map[item_id] = 0.0
                     self.update_progress_ui(item_id, 0.0, "00:00 / --:--", "0.0x", "0 fps", "ETA: --:--")
                 stderr_lines = deque(maxlen=1000)
@@ -8636,9 +8733,10 @@ class EncoderApp:
                         if temp_out_file and os.path.exists(temp_out_file):
                             try: os.remove(temp_out_file)
                             except OSError: pass
-                        tc_idx = cmd.index("-timecode")
-                        cmd.pop(tc_idx)
-                        cmd.pop(tc_idx)
+                        while "-timecode" in cmd:
+                            tc_idx = cmd.index("-timecode")
+                            cmd.pop(tc_idx)
+                            cmd.pop(tc_idx)
                         continue
                     if subtitle_args and any(arg in cmd for arg in subtitle_args) and any(k in stderr_dump.lower() for k in ("subtitle", "mov_text", "packet too large", "failed to convert", "subrip")):
                         self.append_log(f"⚠️ [WARNING] Subtitle muxing failed for {display_name}. Retrying without subtitles...\n")
@@ -8688,10 +8786,14 @@ class EncoderApp:
                     if out_ext in (".mp4", ".mov") and _transplant_mp4_udta_and_uuid(f, temp_out_file):
                         self.append_log(f"ℹ️ [META] Preserved camera & GPMF metadata atoms for '{display_name}'.\n")
                     os.replace(temp_out_file, out_file)
+                if temp_matte_out_file and os.path.exists(temp_matte_out_file):
+                    os.replace(temp_matte_out_file, matte_out_file)
                 stats_str, orig_sz, new_sz = "", 0, 0
                 try:
                     orig_sz = os.path.getsize(f) if (f and os.path.exists(f)) else 0
                     new_sz = os.path.getsize(out_file) if (out_file and os.path.exists(out_file)) else 0
+                    if matte_out_file and os.path.exists(matte_out_file):
+                        new_sz += os.path.getsize(matte_out_file)
                     final_dur = duration if duration > 0 else cur_sec
                     avg_bps = (new_sz * 8.0 / final_dur) if (final_dur > 0 and new_sz > 0) else 0
                     avg_br_str = format_bitrate(avg_bps)
@@ -8718,6 +8820,7 @@ class EncoderApp:
                     current_item["pending_done_stats"] = stats_str
                 with self.process_lock:
                     self.active_output_files.pop(item_id, None)
+                    self.active_output_files.pop(f"{item_id}_matte", None)
                 if not getattr(self, "_closing_app", False):
                     self.save_queue_state()
             else:
@@ -8748,6 +8851,7 @@ class EncoderApp:
             self.ui_queue.put(("job_end", (item_id, is_completed)))
             with self.process_lock:
                 self.active_output_files.pop(item_id, None)
+                self.active_output_files.pop(f"{item_id}_matte", None)
                 self.retrying_ids.discard(item_id)
                 if exit_code != 0 or is_cancelled:
                     self._last_hw_release_time = time.time()
@@ -8766,7 +8870,13 @@ class EncoderApp:
                     os.remove(temp_out_file)
                 except OSError:
                     pass
+            if not is_completed and temp_matte_out_file and os.path.exists(temp_matte_out_file):
+                try:
+                    os.remove(temp_matte_out_file)
+                except OSError:
+                    pass
             release_output_path(lock_file)
+            release_output_path(matte_lock_file)
             self.rebalance_concurrency()
 
 def main():
